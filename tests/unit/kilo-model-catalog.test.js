@@ -74,14 +74,12 @@ describe("Kilo Model Catalog & Integration Audit", () => {
       "kilo-auto/free",
       "openrouter/free",
       "reflection/beam-free",
+      "recursive/flint-v1.0:free",
       "liquid/lfm-3-1.7b:free",
-      "cohere/north-mini-code:free",
       "particle-ai/particle-1:free",
-      "inclusionai/ling-3.2-flash:free",
       "nvidia/nemotron-3-ultra-550b-a55b:free",
       "nvidia/nemotron-3.5-lightning:free",
       "baidu/ernie-5.5-flash-preview:free",
-      "dots-studio/dots-3-note-preview:free",
       "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
       "nvidia/nemotron-3.5-super-vl:free",
     ];
@@ -94,6 +92,9 @@ describe("Kilo Model Catalog & Integration Audit", () => {
         "liquid/lfm-2.5-2.6b:free",
         "poolside/laguna-s-2.1:free",
         "kwaipilot/kat-coder-pro-v2.5:free",
+        "cohere/north-mini-code:free",
+        "inclusionai/ling-3.2-flash:free",
+        "dots-studio/dots-3-note-preview:free",
       ];
 
       for (const deadId of deprecatedModels) {
@@ -103,9 +104,17 @@ describe("Kilo Model Catalog & Integration Audit", () => {
       }
     });
 
-    it("includes all 13 verified active free models in kilocode and kilo-gateway", () => {
+    it("includes exactly 11 verified active free models in kilocode and kilo-gateway", () => {
       const kcIds = new Set(kilocodeRegistry.models.map((m) => m.id));
       const kgwIds = new Set(kiloGatewayRegistry.models.map((m) => m.id));
+
+      expect(kilocodeRegistry.models.filter((m) => m.isFree).map((m) => m.id)).toEqual(EXPECTED_FREE_MODEL_IDS);
+      expect(kiloGatewayRegistry.models.filter((m) => m.isFree).map((m) => m.id)).toEqual(EXPECTED_FREE_MODEL_IDS);
+      expect(VERIFIED_KILO_STATIC_FREE_MODELS.map((m) => m.id)).toEqual(EXPECTED_FREE_MODEL_IDS);
+      expect(kiloGatewayRegistry.models.filter((m) => !m.isFree).map((m) => m.id)).toEqual([
+        "kilo-auto/frontier",
+        "kilo-auto/balanced",
+      ]);
 
       for (const expectedId of EXPECTED_FREE_MODEL_IDS) {
         expect(kcIds.has(expectedId)).toBe(true);
@@ -132,6 +141,12 @@ describe("Kilo Model Catalog & Integration Audit", () => {
       const lfm = kilocodeRegistry.models.find((m) => m.id === "liquid/lfm-3-1.7b:free");
       expect(lfm.contextLength).toBe(262144);
       expect(lfm.supportsVision).toBeUndefined(); // no vision
+
+      const flint = kilocodeRegistry.models.find((m) => m.id === "recursive/flint-v1.0:free");
+      expect(flint.contextLength).toBe(262144);
+      expect(flint.supportsTools).toBe(true);
+      expect(flint.supportsReasoning).toBe(true);
+      expect(flint.supportsVision).toBeUndefined(); // no vision
     });
 
     it("provides defaults and models via config helpers", () => {
@@ -140,8 +155,8 @@ describe("Kilo Model Catalog & Integration Audit", () => {
 
       const kcModels = getProviderModels("kc");
       const kgwModels = getProviderModels("kgw");
-      expect(kcModels.length).toBe(13);
-      expect(kgwModels.length).toBeGreaterThanOrEqual(15);
+      expect(kcModels.length).toBe(11);
+      expect(kgwModels.length).toBe(13);
     });
   });
 
@@ -200,6 +215,60 @@ describe("Kilo Model Catalog & Integration Audit", () => {
   });
 
   describe("Free Models Dynamic Route & Resilient Caching", () => {
+    it("keeps removed and unselected models out of live, cached, refreshed, stale and restarted defaults", async () => {
+      const expectedIds = VERIFIED_KILO_STATIC_FREE_MODELS.map((model) => model.id);
+      const excludedIds = [
+        "cohere/north-mini-code:free",
+        "inclusionai/ling-3.2-flash:free",
+        "dots-studio/dots-3-note-preview:free",
+        "stealth/glyph-cluster",
+        "scaledown/toolcall:free",
+      ];
+      const upstreamModels = [...expectedIds, ...excludedIds, expectedIds[0]].map((id) => ({
+        id,
+        isFree: true,
+        context_length: 256000,
+      }));
+      global.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ data: upstreamModels }) });
+
+      const readModels = async (request) => {
+        const response = await kiloFreeModelsRouteHandler(request);
+        const data = await response.json();
+        expect(data.models.map((model) => model.id)).toEqual(expectedIds);
+        expect(data.count).toBe(11);
+        return data;
+      };
+
+      expect((await readModels()).source).toBe("live");
+      expect(global.fetch).toHaveBeenCalledWith(
+        "https://api.kilo.ai/api/gateway/models",
+        expect.objectContaining({ cache: "no-store" })
+      );
+      expect((await readModels()).source).toBe("cached");
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect((await readModels({ url: "http://localhost/api/providers/kilo/free-models?refresh=true" })).source).toBe("live");
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+
+      const originalNow = Date.now;
+      try {
+        Date.now = () => originalNow() + 65 * 60 * 1000;
+        global.fetch.mockRejectedValue(new Error("Upstream unavailable"));
+        expect((await readModels()).source).toBe("stale");
+      } finally {
+        Date.now = originalNow;
+      }
+
+      _resetKiloModelsCache();
+      expect((await readModels()).source).toBe("static_fallback");
+      global.fetch.mockResolvedValue({ ok: true, json: async () => ({ data: upstreamModels }) });
+      expect((await readModels()).source).toBe("live");
+
+      for (const id of excludedIds) {
+        expect(isValidModel("kc", id)).toBe(true);
+        expect(isValidModel("kgw", id)).toBe(true);
+      }
+    });
+
     it("parses capabilities and deduplicates models in parseKiloFreeModels", () => {
       const raw = [
         {

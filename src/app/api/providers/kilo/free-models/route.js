@@ -40,6 +40,17 @@ export const VERIFIED_KILO_STATIC_FREE_MODELS = [
     supportsAudio: false,
   },
   {
+    id: "recursive/flint-v1.0:free",
+    name: "Recursive: Flint (free)",
+    contextLength: 262144,
+    context_length: 262144,
+    isFree: true,
+    supportsTools: true,
+    supportsReasoning: true,
+    supportsVision: false,
+    supportsAudio: false,
+  },
+  {
     id: "liquid/lfm-3-1.7b:free",
     name: "LiquidAI: LFM3-1.7B (free)",
     contextLength: 262144,
@@ -51,30 +62,8 @@ export const VERIFIED_KILO_STATIC_FREE_MODELS = [
     supportsAudio: false,
   },
   {
-    id: "cohere/north-mini-code:free",
-    name: "Cohere: North Mini Code (free)",
-    contextLength: 256000,
-    context_length: 256000,
-    isFree: true,
-    supportsTools: true,
-    supportsReasoning: true,
-    supportsVision: false,
-    supportsAudio: false,
-  },
-  {
     id: "particle-ai/particle-1:free",
     name: "Particle AI: Particle-1 (free)",
-    contextLength: 1048576,
-    context_length: 1048576,
-    isFree: true,
-    supportsTools: true,
-    supportsReasoning: true,
-    supportsVision: true,
-    supportsAudio: false,
-  },
-  {
-    id: "inclusionai/ling-3.2-flash:free",
-    name: "inclusionAI: Ling 3.2 Flash (free)",
     contextLength: 1048576,
     context_length: 1048576,
     isFree: true,
@@ -117,17 +106,6 @@ export const VERIFIED_KILO_STATIC_FREE_MODELS = [
     supportsAudio: false,
   },
   {
-    id: "dots-studio/dots-3-note-preview:free",
-    name: "Dots Studio: Dots3-Note Preview (free)",
-    contextLength: 512000,
-    context_length: 512000,
-    isFree: true,
-    supportsTools: true,
-    supportsReasoning: true,
-    supportsVision: true,
-    supportsAudio: false,
-  },
-  {
     id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
     name: "NVIDIA: Nemotron 3 Nano Omni (free)",
     contextLength: 256000,
@@ -157,6 +135,7 @@ let cachedModels = null;
 let cacheTimestamp = 0;
 let inFlightPromise = null;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes
+const DEFAULT_FREE_MODEL_IDS = new Set(VERIFIED_KILO_STATIC_FREE_MODELS.map((model) => model.id));
 
 export function _resetKiloModelsCache() {
   cachedModels = null;
@@ -207,6 +186,7 @@ export function parseKiloFreeModels(allModels) {
 
 async function fetchKiloModelsUpstream() {
   const res = await fetch(KILO_MODELS_URL, {
+    cache: "no-store",
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(10000),
   });
@@ -217,7 +197,7 @@ async function fetchKiloModelsUpstream() {
 
   const json = await res.json();
   const rawList = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
-  return parseKiloFreeModels(rawList);
+  return parseKiloFreeModels(rawList).filter((model) => DEFAULT_FREE_MODEL_IDS.has(model.id));
 }
 
 export async function GET(request) {

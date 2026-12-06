@@ -6,6 +6,7 @@ import { getSettings } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleTtsCore } from "open-sse/handlers/ttsCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { resolveTestConnection } from "@/lib/auth/testConnection.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { handleComboChat } from "open-sse/services/combo.js";
@@ -83,9 +84,14 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
+  const testPin = await resolveTestConnection(request, provider);
+  if (testPin.error) return errorResponse(testPin.error.status, testPin.error.message);
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, testPin.credentialsOptions);
+    if (credentials?.connectionUnavailable) {
+      return errorResponse(credentials.status || HTTP_STATUS.SERVICE_UNAVAILABLE, credentials.reason || "Pinned connection unavailable");
+    }
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
@@ -102,6 +108,8 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language, st
     const result = await handleTtsCore({ provider, model, input: body.input, credentials, responseFormat, language, style });
 
     if (result.success) return result.response;
+
+    if (testPin.active) return result.response || errorResponse(result.status, result.error);
 
     const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
     if (shouldFallback) {

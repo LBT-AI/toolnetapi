@@ -1,6 +1,7 @@
 import { getApiKeys } from "@/lib/localDb";
 import { UPDATER_CONFIG } from "@/shared/constants/config";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
+import { TEST_CONNECTION_HEADER } from "@/lib/auth/testConnectionToken.js";
 
 const CLI_TOKEN_SALT = "9r-cli-auth";
 
@@ -50,8 +51,11 @@ async function getInternalHeaders() {
   return headers;
 }
 
-export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || UPDATER_CONFIG.appPort}`) {
+export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || UPDATER_CONFIG.appPort}`, testToken = null) {
   const headers = await getInternalHeaders();
+  // Only a server-issued token can pin an internal connection; a raw
+  // connectionId supplied by a public caller is never forwarded.
+  if (testToken) headers[TEST_CONNECTION_HEADER] = testToken;
   const start = Date.now();
 
   if (kind === "embedding") {

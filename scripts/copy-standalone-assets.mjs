@@ -57,6 +57,16 @@ export function copyStandaloneAssets({ projectRoot = process.cwd(), distDir = pr
       console.log(`[standalone-assets] Skipping node-pty build copy (source and destination are identical)`);
     }
   }
+
+  // Ensure connectionStatus.js is included in standalone build (Next.js file tracing may miss it)
+  const connectionStatusSource = resolve(projectRoot, "src", "shared", "utils", "connectionStatus.js");
+  const connectionStatusDestination = resolve(standaloneDir, "src", "shared", "utils", "connectionStatus.js");
+  if (existsSync(connectionStatusSource)) {
+    cpSync(connectionStatusSource, connectionStatusDestination, { force: true });
+    console.log(`[standalone-assets] Copied connectionStatus.js to ${connectionStatusDestination}`);
+  } else {
+    console.warn("[standalone-assets] WARNING: connectionStatus.js not found at source, skipping copy");
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(dirname(fileURLToPath(import.meta.url)), "copy-standalone-assets.mjs")) {

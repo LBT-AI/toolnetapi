@@ -1,13 +1,33 @@
 import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+import {
+  MAX_RATE_LIMIT_COOLDOWN_MS,
+  ERROR_KIND,
+  AUTH_REQUIRED_TEST_STATUS,
+  classifyErrorKind,
+  isAuthErrorStatus,
+} from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS, CLI_FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache } from "./antigravityQuota.js";
 import * as log from "../utils/logger.js";
 
 // Mutex to prevent race conditions during account selection
 let selectionMutex = Promise.resolve();
+
+// Serialize read-modify-write of error state per connection. A successful
+// request and a concurrent 401 must not overwrite each other's decision.
+const errorStateLocks = new Map();
+
+function withErrorStateLock(connectionId, task) {
+  const previous = errorStateLocks.get(connectionId) || Promise.resolve();
+  const current = previous.catch(() => {}).then(task);
+  errorStateLocks.set(connectionId, current);
+  current.finally(() => {
+    if (errorStateLocks.get(connectionId) === current) errorStateLocks.delete(connectionId);
+  }).catch(() => {});
+  return current;
+}
 
 const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
 
@@ -82,9 +102,11 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const isAntigravity = providerId === "antigravity";
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
 
-    // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
+    // Filter out connections whose token was rejected by upstream. This flag is
+    // persistent: a cooldown expiring is NOT evidence the credentials are valid.
     const availableConnections = connections.filter(c => {
       if (excludeSet.has(c.id)) return false;
+      if (c.authRequired) return false;
       if (isModelLockActive(c, model)) return false;
       // Antigravity: skip if live quota exhausted for this model
       if (isAntigravity && model && antigravityQuotaCache) {
@@ -102,13 +124,24 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     connections.forEach(c => {
       const excluded = excludeSet.has(c.id);
       const locked = isModelLockActive(c, model);
-      if (excluded || locked) {
+      if (excluded || locked || c.authRequired) {
         const lockUntil = getEarliestModelLockUntil(c);
-        log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${locked ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
+        log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${c.authRequired ? "authRequired" : ""} ${locked ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
       }
     });
 
     if (availableConnections.length === 0) {
+      // Re-auth is a terminal state for selection: never silently reuse a
+      // rejected token and never report it as a cooldown/model-not-found.
+      if (connections.length > 0 && connections.every(c => c.authRequired)) {
+        log.warn("AUTH", `${provider} | all ${connections.length} accounts require re-authentication`);
+        // Only the chat handler opts into this marker so other modalities keep
+        // their existing "no credentials" behaviour with a plain null.
+        return options.returnAuthRequiredMarker
+          ? { allAuthRequired: true, lastErrorCode: 401 }
+          : null;
+      }
+
       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
       const lockedConns = connections.filter(c => isModelLockActive(c, model));
       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
@@ -260,137 +293,191 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
 
 /**
  * Mark account+model as unavailable — locks modelLock_${model} in DB.
- * All errors (429, 401, 5xx, etc.) lock per model, not per account.
+ * Error kinds stay in their own scope: a bad model/endpoint never writes a
+ * connection error, 401 requires explicit re-auth, and 429 quota never rotates
+ * the pool to sidestep the limit.
  * @param {string} connectionId
  * @param {number} status - HTTP status code from upstream
  * @param {string} errorText
  * @param {string|null} provider
  * @param {string|null} model - The specific model that triggered the error
- * @returns {{ shouldFallback: boolean, cooldownMs: number }}
+ * @param {number|null} resetsAtMs - Precise reset time from upstream (Retry-After/resets_at)
+ * @param {{ errorKind?: string }} [options]
+ * @returns {{ shouldFallback: boolean, cooldownMs: number, errorKind: string, modelScoped?: boolean }}
  */
 // Max cooldown for noAuth providers (proxies, not real accounts)
 const NOAUTH_MAX_COOLDOWN_MS = 5000;
 const NOAUTH_MAX_BACKOFF_LEVEL = 1;
 
-export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null) {
-  if (!connectionId || connectionId === "noauth") return { shouldFallback: false, cooldownMs: 0 };
-  const connections = await getProviderConnections({ provider });
-  const conn = connections.find(c => c.id === connectionId);
-  const backoffLevel = conn?.backoffLevel || 0;
+export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null, options = {}) {
+  if (!connectionId || connectionId === "noauth") return { shouldFallback: false, cooldownMs: 0, errorKind: null };
 
-  // Detect noAuth providers (opencode, etc.) — connections are proxies, not accounts
-  const providerId = resolveProviderId(provider);
-  const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth || !!CLI_FREE_PROVIDERS[providerId]?.noAuth;
+  const errorKind = options.errorKind || classifyErrorKind(status, errorText);
 
-  // GitHub premium-request exhaustion is account-wide until the next UTC month.
-  const githubResetAtMs = githubMonthlyResetMs(status, errorText, provider);
-
-  // Provider-specific precise cooldown (e.g. codex usage_limit_reached resets_at) overrides backoff
-  let shouldFallback, cooldownMs, newBackoffLevel;
-  if (githubResetAtMs) {
-    shouldFallback = true;
-    cooldownMs = githubResetAtMs - Date.now();
-    newBackoffLevel = 0;
-  } else if (resetsAtMs && resetsAtMs > Date.now()) {
-    shouldFallback = true;
-    // Antigravity quota API provides exact per-model resetAt. Do not truncate it.
-    cooldownMs = resolveProviderId(provider) === "antigravity"
-      ? resetsAtMs - Date.now()
-      : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
-    newBackoffLevel = 0;
-  } else {
-    // For noAuth providers, feed backoff level 0 to prevent escalation
-    const effectiveBackoff = isFreeNoAuth ? 0 : backoffLevel;
-    ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, effectiveBackoff));
+  // Guard: model/endpoint 404 is deterministic and model-level. Never rotate the
+  // connection pool for it and never persist it as a connection auth error.
+  if (errorKind === ERROR_KIND.MODEL_NOT_FOUND || errorKind === ERROR_KIND.ENDPOINT_NOT_FOUND) {
+    log.warn("AUTH", `${connectionId.slice(0, 8)} | ${errorKind} [${status}] — not a connection error`);
+    return {
+      shouldFallback: false,
+      cooldownMs: 0,
+      errorKind,
+      modelScoped: errorKind === ERROR_KIND.MODEL_NOT_FOUND
+    };
   }
-  if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
 
-  // noAuth providers: cap cooldown and backoff — connections are proxies, not quota-bearing accounts.
-  // EXCEPTION: when the upstream sends an explicit retry-after (resetsAtMs), the caller passes it in and
-  // we honour it in full — this is a per-IP daily quota (OpenCode FreeUsageLimitError) that the proxy
-  // should stay locked for so the system can rotate to the next IP naturally.
-  // For transient load-shedding with no resetsAtMs we still cap to NOAUTH_MAX_COOLDOWN_MS.
-  if (isFreeNoAuth) {
-    if (!resetsAtMs || resetsAtMs <= Date.now()) {
-      cooldownMs = Math.min(cooldownMs, NOAUTH_MAX_COOLDOWN_MS);
+  return withErrorStateLock(connectionId, async () => {
+    const connections = await getProviderConnections({ provider });
+    const conn = connections.find(c => c.id === connectionId);
+    const backoffLevel = conn?.backoffLevel || 0;
+
+    // Detect noAuth providers (opencode, etc.) — connections are proxies, not accounts
+    const providerId = resolveProviderId(provider);
+    const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth || !!CLI_FREE_PROVIDERS[providerId]?.noAuth;
+
+    // GitHub premium-request exhaustion is account-wide until the next UTC month.
+    const githubResetAtMs = githubMonthlyResetMs(status, errorText, provider);
+    const check = checkFallbackError(status, errorText, isFreeNoAuth ? 0 : backoffLevel, provider);
+    const authRequired = errorKind === ERROR_KIND.AUTH || Boolean(check.authRequired);
+
+    // Provider-specific precise cooldown (e.g. codex resets_at, Retry-After) overrides backoff
+    let shouldFallback, cooldownMs, newBackoffLevel;
+    if (githubResetAtMs) {
+      shouldFallback = true;
+      cooldownMs = githubResetAtMs - Date.now();
+      newBackoffLevel = 0;
+    } else if (resetsAtMs && resetsAtMs > Date.now()) {
+      shouldFallback = true;
+      // Antigravity quota API provides exact per-model resetAt. Do not truncate it.
+      cooldownMs = providerId === "antigravity"
+        ? resetsAtMs - Date.now()
+        : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
+      newBackoffLevel = 0;
+    } else {
+      ({ shouldFallback, cooldownMs, newBackoffLevel } = check);
     }
-    newBackoffLevel = Math.min(newBackoffLevel ?? 0, NOAUTH_MAX_BACKOFF_LEVEL);
-  }
+    if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0, errorKind };
 
-  const reason = typeof errorText === "string" ? errorText.slice(0, 100) : "Provider error";
-  const lockUpdate = buildModelLockUpdate(githubResetAtMs ? null : model, cooldownMs);
+    // A quota is exhausted for this account, not a signal to spend another
+    // account's quota. noAuth proxies keep their designed per-IP rotation.
+    const rotationAllowed = errorKind !== ERROR_KIND.QUOTA || isFreeNoAuth;
 
-  const isPermanentAuthError = status === 401 || status === 403 || status === 402;
-  const updatePayload = {
-    ...lockUpdate,
-    lastError: reason,
-    errorCode: status,
-    lastErrorAt: new Date().toISOString(),
-    backoffLevel: newBackoffLevel ?? backoffLevel
-  };
+    // noAuth providers: cap cooldown and backoff — connections are proxies, not quota-bearing accounts.
+    // EXCEPTION: an explicit retry-after (resetsAtMs) is honoured in full: that is a
+    // per-IP daily quota which should stay locked so rotation drains the pool.
+    if (isFreeNoAuth) {
+      if (!resetsAtMs || resetsAtMs <= Date.now()) {
+        cooldownMs = Math.min(cooldownMs, NOAUTH_MAX_COOLDOWN_MS);
+      }
+      newBackoffLevel = Math.min(newBackoffLevel ?? 0, NOAUTH_MAX_BACKOFF_LEVEL);
+    }
 
-  // 429 rate limit, 404 (model-specific), and 5xx transient errors do NOT invalidate the account credentials.
-  // Only permanent auth errors (401/402/403) or GitHub monthly account exhaustion set testStatus: "unavailable".
-  // noAuth providers: never mark as "unavailable" — they have no credentials to invalidate.
-  if (!isFreeNoAuth && (isPermanentAuthError || githubResetAtMs)) {
-    updatePayload.testStatus = "unavailable";
-  }
+    const reason = typeof errorText === "string" ? errorText.slice(0, 100) : "Provider error";
+    const lockUpdate = buildModelLockUpdate(githubResetAtMs ? null : model, cooldownMs);
+    const updatePayload = {
+      ...lockUpdate,
+      lastError: reason,
+      errorCode: status,
+      lastErrorAt: new Date().toISOString(),
+      backoffLevel: newBackoffLevel ?? backoffLevel
+    };
 
-  await updateProviderConnection(connectionId, updatePayload);
+    // 429/5xx never invalidate credentials. 401/403 require re-auth — a
+    // persistent flag that survives the 120s cooldown. Billing (402) and
+    // GitHub monthly exhaustion remain account-wide cooldowns as before.
+    if (!isFreeNoAuth) {
+      // Includes text-only auth signals such as INVALID_TOKEN in a non-401 body.
+      if (authRequired) {
+        updatePayload.authRequired = true;
+        updatePayload.testStatus = AUTH_REQUIRED_TEST_STATUS;
+      } else if (status === 402 || githubResetAtMs) {
+        updatePayload.testStatus = "unavailable";
+      }
+    }
 
-  const lockKey = Object.keys(lockUpdate)[0];
-  const connName = conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8);
-  log.warn("AUTH", `${connName} locked ${lockKey} for ${Math.round(cooldownMs / 1000)}s [${status}]`);
+    await updateProviderConnection(connectionId, updatePayload);
 
-  if (provider && status && reason) {
-    console.error(`❌ ${provider} [${status}]: ${reason}`);
-  }
+    const lockKey = Object.keys(lockUpdate)[0];
+    const connName = conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8);
+    log.warn("AUTH", `${connName} locked ${lockKey} for ${Math.round(cooldownMs / 1000)}s [${status}]${authRequired ? " REAUTH-REQUIRED" : ""}`);
 
-  return { shouldFallback: true, cooldownMs };
+    if (provider && status && reason) {
+      console.error(`❌ ${provider} [${status}]: ${reason}`);
+    }
+
+    return { shouldFallback: rotationAllowed, cooldownMs, errorKind };
+  });
 }
 
 /**
  * Clear account error status on successful request.
- * - Clears modelLock_${model} (the model that just succeeded)
- * - Lazy-cleans any other expired modelLock_* keys
- * - Resets error state only if no active locks remain
+ * - Clears modelLock_${model} (the model that just succeeded) and expired locks
+ * - Clears connection-level errorCode/lastError/lastErrorAt only when both the
+ *   error and the success are in scope (no pending auth error, or verified)
+ * - A 401/403 is restored ONLY by re-auth or an explicit validation success
  * @param {string} connectionId
  * @param {object} currentConnection - credentials object (has _connection) or raw connection
  * @param {string|null} model - model that succeeded
+ * @param {{ verified?: boolean }} [options] - verified=true marks a real validation success
  */
-export async function clearAccountError(connectionId, currentConnection, model = null) {
+export async function clearAccountError(connectionId, currentConnection, model = null, options = {}) {
   if (!connectionId || connectionId === "noauth") return;
-  const conn = currentConnection._connection || currentConnection;
-  const now = Date.now();
-  const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
 
-  if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return;
+  return withErrorStateLock(connectionId, async () => {
+    const snapshot = currentConnection?._connection || currentConnection || {};
+    const freshList = await getProviderConnections({ provider: snapshot.provider });
+    const conn = freshList.find(c => c.id === connectionId) || snapshot;
+    const now = Date.now();
+    const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
+    const verified = options.verified === true;
 
-  // Keys to clear: current model's lock + all expired locks
-  const keysToClear = allLockKeys.filter(k => {
-    if (model && k === `modelLock_${model}`) return true; // succeeded model
-    if (model && k === "modelLock___all") return true;    // account-level lock
-    const expiry = conn[k];
-    return expiry && new Date(expiry).getTime() <= now;   // expired
+    // Keys to clear: current model's lock + all expired locks
+    const keysToClear = allLockKeys.filter(k => {
+      if (model && k === `modelLock_${model}`) return true; // succeeded model
+      if (model && k === "modelLock___all") return true;    // account-level lock
+      const expiry = conn[k];
+      return expiry && new Date(expiry).getTime() <= now;   // expired
+    });
+
+    if (keysToClear.length === 0 && !conn.errorCode && !conn.lastError && !conn.authRequired && !conn.testStatus) return;
+
+    const clearObj = Object.fromEntries(keysToClear.map(k => [k, null]));
+    const remainingActiveLocks = allLockKeys.filter(k => {
+      if (keysToClear.includes(k)) return false;
+      const expiry = conn[k];
+      return expiry && new Date(expiry).getTime() > now;
+    });
+
+    const pendingAuthError = Boolean(conn.authRequired)
+      || isAuthErrorStatus(conn.errorCode)
+      || conn.testStatus === AUTH_REQUIRED_TEST_STATUS
+      || conn.testStatus === "unavailable";
+
+    // A normal successful request does not verify credentials that upstream
+    // already rejected. Keep the auth error intact; only reclaim model locks.
+    if (pendingAuthError && !verified) {
+      if (keysToClear.length === 0) return;
+      await updateProviderConnection(connectionId, clearObj);
+      return;
+    }
+
+    if (remainingActiveLocks.length === 0) {
+      Object.assign(clearObj, { testStatus: "active", lastError: null, lastErrorAt: null, errorCode: null, backoffLevel: 0 });
+      if (verified) clearObj.authRequired = null;
+    } else if (verified) {
+      // Validation is authoritative for the connection even while unrelated
+      // models remain locked; it never clears modelLock_* keys.
+      Object.assign(clearObj, {
+        testStatus: "active",
+        lastError: null,
+        lastErrorAt: null,
+        errorCode: null,
+        authRequired: null,
+      });
+    }
+
+    await updateProviderConnection(connectionId, clearObj);
   });
-
-  if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError) return;
-
-  // Check if any active locks remain after clearing
-  const remainingActiveLocks = allLockKeys.filter(k => {
-    if (keysToClear.includes(k)) return false;
-    const expiry = conn[k];
-    return expiry && new Date(expiry).getTime() > now;
-  });
-
-  const clearObj = Object.fromEntries(keysToClear.map(k => [k, null]));
-
-  // Only reset error state if no active locks remain
-  if (remainingActiveLocks.length === 0) {
-    Object.assign(clearObj, { testStatus: "active", lastError: null, lastErrorAt: null, backoffLevel: 0 });
-  }
-
-  await updateProviderConnection(connectionId, clearObj);
 }
 
 /**

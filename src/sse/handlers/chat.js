@@ -288,7 +288,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return unavailableResponse(HTTP_STATUS.TOO_MANY_REQUESTS || 429, lastError || `[${provider}/${model}] Rate limited`, null, `retry after a few seconds`);
     }
 
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { returnAuthRequiredMarker: true });
+
+    // Re-auth required: never reuse a rejected token, never report it as a
+    // model/cooldown problem, and never rotate the pool to work around it.
+    if (credentials?.allAuthRequired) {
+      return errorResponse(HTTP_STATUS.UNAUTHORIZED, `[${provider}/${model}] Authentication required — re-authenticate this connection`);
+    }
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -356,7 +362,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         await updateProviderCredentials(credentials.connectionId, {
           ...newCreds,
           existingProviderSpecificData: credentials.providerSpecificData,
-          testStatus: "active"
+          testStatus: "active",
+          authRequired: null
         });
       },
       onRequestSuccess: async () => {
@@ -379,11 +386,25 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       if (quotaResetMs) resetsAtMs = quotaResetMs;
     }
 
+    // Guard: a missing model/endpoint is a client error. Return it verbatim —
+    // do not lock the connection and do not rotate through the whole pool.
+    if (result.status === HTTP_STATUS.NOT_FOUND) {
+      return result.response;
+    }
+
     // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
     // Do not persist a modelLock_* for this path.
     const shouldFallback = provider === "antigravity" && quotaResetMs
       ? true
-      : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
+      : (await markAccountUnavailable(
+        credentials.connectionId,
+        result.status,
+        result.error,
+        provider,
+        model,
+        resetsAtMs,
+        { errorKind: result.errorKind }
+      )).shouldFallback;
 
     if (shouldFallback) {
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
@@ -624,7 +645,8 @@ async function handleAlibabaStandardChat(body, provider, model, clientRawRequest
         await updateProviderCredentials(credentials.connectionId, {
           ...newCreds,
           existingProviderSpecificData: credentials.providerSpecificData,
-          testStatus: "active"
+          testStatus: "active",
+          authRequired: null
         });
       },
       onRequestSuccess: async () => {

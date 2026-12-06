@@ -1,4 +1,13 @@
-import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES } from "../config/errorConfig.js";
+import {
+  ERROR_TYPES,
+  DEFAULT_ERROR_MESSAGES,
+  ERROR_KIND,
+  MODEL_NOT_FOUND_CODE,
+  ENDPOINT_NOT_FOUND_CODE,
+  MAX_RATE_LIMIT_COOLDOWN_MS,
+  classifyErrorKind,
+  parseRetryAfterMs,
+} from "../config/errorConfig.js";
 
 /**
  * Build OpenAI-compatible error response body
@@ -6,7 +15,7 @@ import { ERROR_TYPES, DEFAULT_ERROR_MESSAGES } from "../config/errorConfig.js";
  * @param {string} message - Error message
  * @returns {object} Error response object
  */
-export function buildErrorBody(statusCode, message) {
+export function buildErrorBody(statusCode, message, errorCodeOverride = null) {
   const errorInfo = ERROR_TYPES[statusCode] || 
     (statusCode >= 500 
       ? { type: "server_error", code: "internal_server_error" }
@@ -16,7 +25,7 @@ export function buildErrorBody(statusCode, message) {
     error: {
       message: message || DEFAULT_ERROR_MESSAGES[statusCode] || "An error occurred",
       type: errorInfo.type,
-      code: errorInfo.code
+      code: errorCodeOverride || errorInfo.code
     }
   };
 }
@@ -27,13 +36,17 @@ export function buildErrorBody(statusCode, message) {
  * @param {string} message - Error message
  * @returns {Response} HTTP Response object
  */
-export function errorResponse(statusCode, message) {
-  return new Response(JSON.stringify(buildErrorBody(statusCode, message)), {
+export function errorResponse(statusCode, message, errorCode = null, retryAfterSec = null) {
+  const headers = {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*"
+  };
+  if (statusCode === 429 && retryAfterSec !== null && retryAfterSec !== undefined) {
+    headers["Retry-After"] = String(Math.max(1, Math.ceil(retryAfterSec)));
+  }
+  return new Response(JSON.stringify(buildErrorBody(statusCode, message, errorCode)), {
     status: statusCode,
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*"
-    }
+    headers
   });
 }
 
@@ -53,7 +66,7 @@ export async function writeStreamError(writer, statusCode, message) {
  * Parse upstream provider error response
  * @param {Response} response - Fetch response from provider
  * @param {object} [executor] - Optional executor with parseError() override for provider-specific parsing
- * @returns {Promise<{statusCode: number, message: string, resetsAtMs?: number}>}
+ * @returns {Promise<{statusCode: number, message: string, resetsAtMs?: number, errorKind?: string, errorCode?: string, retryAfterSec?: number}>}
  */
 export async function parseUpstreamError(response, executor = null) {
   let bodyText = "";
@@ -69,7 +82,11 @@ export async function parseUpstreamError(response, executor = null) {
       const parsed = executor.parseError(response, bodyText);
       if (parsed && typeof parsed === "object") {
         const msg = parsed.message || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
-        return { statusCode: parsed.status || response.status, message: msg, resetsAtMs: parsed.resetsAtMs };
+        return withErrorMetadata({
+          statusCode: parsed.status || response.status,
+          message: msg,
+          resetsAtMs: parsed.resetsAtMs
+        }, response, msg);
       }
     } catch { /* fall through to default parsing */ }
   }
@@ -85,7 +102,30 @@ export async function parseUpstreamError(response, executor = null) {
   const messageStr = typeof message === "string" ? message : JSON.stringify(message);
   const finalMessage = messageStr || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
 
-  return { statusCode: response.status, message: finalMessage };
+  return withErrorMetadata({ statusCode: response.status, message: finalMessage }, response, finalMessage);
+}
+
+/**
+ * Attach provider-agnostic classification plus Retry-After to a parsed error.
+ * An executor-provided reset time always wins; otherwise Retry-After is honoured.
+ */
+function withErrorMetadata(result, response, message) {
+  const errorKind = classifyErrorKind(result.statusCode, message);
+  const retryAfterMs = parseRetryAfterMs(response?.headers?.get?.("Retry-After"));
+
+  let errorCode;
+  if (errorKind === ERROR_KIND.MODEL_NOT_FOUND) errorCode = MODEL_NOT_FOUND_CODE;
+  else if (errorKind === ERROR_KIND.ENDPOINT_NOT_FOUND) errorCode = ENDPOINT_NOT_FOUND_CODE;
+
+  return {
+    ...result,
+    errorKind,
+    errorCode,
+    retryAfterSec: retryAfterMs === null ? undefined : Math.ceil(retryAfterMs / 1000),
+    resetsAtMs: result.resetsAtMs ?? (retryAfterMs === null
+      ? undefined
+      : Date.now() + Math.min(retryAfterMs, MAX_RATE_LIMIT_COOLDOWN_MS))
+  };
 }
 
 /**
@@ -93,15 +133,19 @@ export async function parseUpstreamError(response, executor = null) {
  * @param {number} statusCode - HTTP status code
  * @param {string} message - Error message
  * @param {number} [resetsAtMs] - Optional precise cooldown expiry (ms epoch) for provider-specific quota errors
+ * @param {{ errorKind?: string, errorCode?: string, retryAfterSec?: number }} [meta]
  * @returns {{ success: false, status: number, error: string, response: Response, resetsAtMs?: number }}
  */
-export function createErrorResult(statusCode, message, resetsAtMs) {
+export function createErrorResult(statusCode, message, resetsAtMs, meta = {}) {
   return {
     success: false,
     status: statusCode,
     error: message,
     resetsAtMs,
-    response: errorResponse(statusCode, message)
+    errorKind: meta.errorKind,
+    errorCode: meta.errorCode,
+    retryAfterSec: meta.retryAfterSec,
+    response: errorResponse(statusCode, message, meta.errorCode, meta.retryAfterSec)
   };
 }
 

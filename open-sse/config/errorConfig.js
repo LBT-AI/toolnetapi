@@ -38,6 +38,95 @@ export const BACKOFF_CONFIG = {
 // Default cooldown for transient/unknown errors
 export const TRANSIENT_COOLDOWN_MS = 30 * 1000;
 
+// Connection state used when upstream rejected the credentials (401 INVALID_TOKEN).
+// Unlike a cooldown, it never expires on its own — only re-auth or an explicit,
+// verified validation success may restore the connection.
+export const AUTH_REQUIRED_TEST_STATUS = "auth-required";
+export const MODEL_NOT_FOUND_CODE = "model_not_found";
+export const ENDPOINT_NOT_FOUND_CODE = "endpoint_not_found";
+
+export const ERROR_KIND = Object.freeze({
+  AUTH: "auth",
+  MODEL_NOT_FOUND: "model_not_found",
+  ENDPOINT_NOT_FOUND: "endpoint_not_found",
+  RATE_LIMIT: "rate_limit",
+  SHARED_CAPACITY: "shared_capacity",
+  QUOTA: "quota",
+  CLIENT: "client",
+  TRANSIENT: "transient"
+});
+
+// Providers with no refresh grant (Kilo uses a device-code token that cannot be
+// refreshed). Never retry a refresh for these, even on 401.
+export const NO_REFRESH_PROVIDERS = new Set(["kilocode"]);
+// Refresh that legitimately works without a refresh token (GitHub Copilot token
+// exchange from the existing access token).
+export const REFRESH_WITHOUT_TOKEN_PROVIDERS = new Set(["github"]);
+
+export function isAuthErrorStatus(status) {
+  return Number(status) === 401 || Number(status) === 403;
+}
+
+/**
+ * Classify an upstream failure into a stable, provider-agnostic kind.
+ * Text signals take precedence over status so a 404 carrying an explicit
+ * "endpoint not found" body is not mislabelled as a missing model.
+ */
+export function classifyErrorKind(status, errorText) {
+  const text = String(errorText || "").toLowerCase();
+
+  if (isAuthErrorStatus(status) || text.includes("invalid_token") || text.includes("invalid api key") || text.includes("unauthorized")) {
+    return ERROR_KIND.AUTH;
+  }
+
+  if (Number(status) === 404) {
+    if (/model[_ -]?not[_ -]?found|unknown model|invalid model|model\s+[^"'\s]+\s+(?:not found|not exist|does not exist)/.test(text)) {
+      return ERROR_KIND.MODEL_NOT_FOUND;
+    }
+    if (/endpoint|route|path|page not found|resource not found|\bnot found\b/.test(text)) {
+      return ERROR_KIND.ENDPOINT_NOT_FOUND;
+    }
+    return ERROR_KIND.ENDPOINT_NOT_FOUND;
+  }
+
+  const limitSignal = /rate limit|too many requests|quota|usage limit|capacity|overloaded|free limit|free usage|ip limit|spending limit|credit|concurrent/.test(text);
+  if (Number(status) === 429 || limitSignal) {
+    if (/quota|usage limit|spending limit|credit|monthly|exhausted|free limit|free usage|has been used up|has run out|balance|arrearage|token quota|free tier/.test(text)) {
+      return ERROR_KIND.QUOTA;
+    }
+    if (/capacity|overloaded|shared|concurrent/.test(text)) {
+      return ERROR_KIND.SHARED_CAPACITY;
+    }
+    return ERROR_KIND.RATE_LIMIT;
+  }
+
+  if (Number(status) >= 400 && Number(status) < 500) return ERROR_KIND.CLIENT;
+  return ERROR_KIND.TRANSIENT;
+}
+
+/** Parse Retry-After (delta seconds or HTTP date) into milliseconds. */
+export function parseRetryAfterMs(value, nowMs = Date.now()) {
+  if (value === undefined || value === null || value === "") return null;
+  const str = String(value).trim();
+  if (/^\d+(?:\.\d+)?$/.test(str)) return Math.max(0, Number(str) * 1000);
+  const parsed = Date.parse(str);
+  return Number.isFinite(parsed) ? Math.max(0, parsed - nowMs) : null;
+}
+
+/**
+ * Whether a 401/403 may attempt a token refresh. Guards prevent pointless
+ * retries for Kilo (device-code token) and for connections without any token.
+ */
+export function canAttemptTokenRefresh(provider, credentials, options = {}) {
+  if (options.noAuth) return false;
+  if (options.status !== undefined && !isAuthErrorStatus(options.status)) return false;
+  if (!credentials) return false;
+  if (NO_REFRESH_PROVIDERS.has(provider)) return false;
+  if (credentials.refreshToken) return true;
+  if (REFRESH_WITHOUT_TOKEN_PROVIDERS.has(provider) && credentials.accessToken) return true;
+  return false;
+}
+
 // Hard cap for provider-reported rate limit cooldown (e.g. codex resets_at can be 5-6h)
 export const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
 
@@ -83,10 +172,11 @@ export const ERROR_RULES = [
 
   // --- Status-based rules (fallback when text doesn't match) ---
   { status: 400, shouldFallback: false }, // Client request errors do not failover
-  { status: 401, cooldownMs: COOLDOWN.long },
+  { status: 401, cooldownMs: COOLDOWN.long, authRequired: true },
   { status: 402, cooldownMs: COOLDOWN.long },
-  { status: 403, cooldownMs: COOLDOWN.long },
-  { status: 404, cooldownMs: COOLDOWN.long },
+  { status: 403, cooldownMs: COOLDOWN.long, authRequired: true },
+  // A missing model/endpoint is deterministic: retrying another account cannot fix it.
+  { status: 404, shouldFallback: false, cooldownMs: 0 },
   { status: 429, backoff: true },
 ];
 

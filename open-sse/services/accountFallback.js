@@ -1,4 +1,10 @@
-import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS } from "../config/errorConfig.js";
+import {
+  ERROR_RULES,
+  BACKOFF_CONFIG,
+  TRANSIENT_COOLDOWN_MS,
+  ERROR_KIND,
+  classifyErrorKind,
+} from "../config/errorConfig.js";
 
 /**
  * Calculate exponential backoff cooldown for rate limits (429)
@@ -24,41 +30,59 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
   const lowerError = errorText
     ? (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).toLowerCase()
     : "";
+  const errorKind = classifyErrorKind(status, errorText);
+
+  // Guard: 404 is a client-side model/endpoint problem. No amount of account
+  // rotation fixes it, so never fall back or lock the whole connection.
+  if (Number(status) === 404) {
+    return { shouldFallback: false, cooldownMs: 0, errorKind };
+  }
 
   for (const rule of ERROR_RULES) {
     if (rule.provider && rule.provider !== provider) continue;
     // Text-based rule: match substring in error message
     if (rule.text && lowerError && lowerError.includes(rule.text)) {
       if (rule.shouldFallback === false) {
-        return { shouldFallback: false, cooldownMs: 0 };
+        return { shouldFallback: false, cooldownMs: 0, errorKind };
       }
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
-        return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel };
+        return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel, errorKind };
       }
-      return { shouldFallback: true, cooldownMs: rule.cooldownMs, modelScoped: Boolean(rule.modelScoped) };
+      return {
+        shouldFallback: true,
+        cooldownMs: rule.cooldownMs,
+        modelScoped: Boolean(rule.modelScoped),
+        authRequired: Boolean(rule.authRequired),
+        errorKind
+      };
     }
 
     // Status-based rule: match HTTP status code
     if (rule.status && rule.status === status) {
       if (rule.shouldFallback === false) {
-        return { shouldFallback: false, cooldownMs: 0 };
+        return { shouldFallback: false, cooldownMs: 0, errorKind };
       }
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
-        return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel };
+        return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel, errorKind };
       }
-      return { shouldFallback: true, cooldownMs: rule.cooldownMs };
+      return {
+        shouldFallback: true,
+        cooldownMs: rule.cooldownMs,
+        authRequired: Boolean(rule.authRequired),
+        errorKind
+      };
     }
   }
 
   // 4xx client errors (400, 422, etc.) should not lock accounts/proxies
   if (status >= 400 && status < 500 && status !== 429 && status !== 401 && status !== 402 && status !== 403 && status !== 404) {
-    return { shouldFallback: false, cooldownMs: 0 };
+    return { shouldFallback: false, cooldownMs: 0, errorKind };
   }
 
   // Default: transient cooldown for any unmatched 5xx/network error
-  return { shouldFallback: true, cooldownMs: TRANSIENT_COOLDOWN_MS };
+  return { shouldFallback: true, cooldownMs: TRANSIENT_COOLDOWN_MS, errorKind: ERROR_KIND.TRANSIENT };
 }
 
 /**

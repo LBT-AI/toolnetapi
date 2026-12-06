@@ -6,7 +6,7 @@ import { USAGE_APIKEY_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/cons
 const SAFE_FIELDS = [
   "id", "provider", "authType", "name", "email", "displayName",
   "priority", "globalPriority", "isActive", "defaultModel",
-  "testStatus", "lastError", "lastErrorAt", "errorCode",
+  "testStatus", "lastError", "lastErrorAt", "lastValidatedAt", "errorCode", "authRequired",
   "expiresAt", "lastUsedAt", "consecutiveUseCount",
   "createdAt", "updatedAt",
 ];

@@ -9,6 +9,7 @@ import { getSettings } from "@/lib/localDb";
 import { getModelInfo } from "../services/model.js";
 import { handleEmbeddingsCore } from "open-sse/handlers/embeddingsCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { resolveTestConnection } from "@/lib/auth/testConnection.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
@@ -93,9 +94,14 @@ export async function handleEmbeddings(request) {
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
+  const testPin = await resolveTestConnection(request, provider);
+  if (testPin.error) return errorResponse(testPin.error.status, testPin.error.message);
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, testPin.credentialsOptions);
+    if (credentials?.connectionUnavailable) {
+      return errorResponse(credentials.status || HTTP_STATUS.SERVICE_UNAVAILABLE, credentials.reason || "Pinned connection unavailable");
+    }
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -123,6 +129,7 @@ export async function handleEmbeddings(request) {
       credentials: refreshedCredentials,
       log,
       onCredentialsRefreshed: async (newCreds) => {
+        if (testPin.active) return;
         await updateProviderCredentials(credentials.connectionId, {
           ...newCreds,
           existingProviderSpecificData: credentials.providerSpecificData,
@@ -130,6 +137,7 @@ export async function handleEmbeddings(request) {
         });
       },
       onRequestSuccess: async () => {
+        if (testPin.active) return;
         await clearAccountError(credentials.connectionId, credentials, model);
       }
     });
@@ -149,6 +157,8 @@ export async function handleEmbeddings(request) {
       }
       return result.response;
     }
+
+    if (testPin.active) return result.response;
 
     const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
 

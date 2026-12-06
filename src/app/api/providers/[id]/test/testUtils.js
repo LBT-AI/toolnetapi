@@ -1073,6 +1073,7 @@ export async function testSingleConnection(id) {
     // Re-auth/validation success is the only path that clears a persistent
     // auth-required flag. Do not restore it on a soft warning.
     authRequired: result.valid && !softWarning ? null : connection.authRequired || null,
+    lastValidatedAt: result.valid && !softWarning ? new Date().toISOString() : connection.lastValidatedAt || null,
   };
 
   if (result.valid && !softWarning) {

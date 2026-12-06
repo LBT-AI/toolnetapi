@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
+import { getStatusVariant as getConnectionStatusVariant, resolveConnectionStatus, formatStatusTime } from "@/shared/utils/connectionStatus";
 import PropTypes from "prop-types";
 import { Badge, Toggle, Tooltip } from "@/shared/components";
 import CooldownTimer from "./CooldownTimer";
@@ -234,12 +234,11 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
     }
   };
 
-  // Determine effective status (override unavailable if cooldown expired)
-  const effectiveStatus = (connection.testStatus === "unavailable" && !isCooldown)
-    ? "active"  // Cooldown expired u2192 treat as active
-    : connection.testStatus;
+  // Cooldown expiry is not validation: the resolver keeps rejected / limited
+  // connections in their real state until re-auth or a verified success.
+  const status = resolveConnectionStatus(connection);
 
-  const getStatusVariant = () => getConnectionStatusVariant(connection.isActive, effectiveStatus);
+  const getStatusVariant = () => getConnectionStatusVariant(connection.isActive, status.key);
 
   const getOneByOneVariant = () => {
     if (!oneByOneStatus) return "default";
@@ -288,7 +287,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
           )}
           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
             <Badge variant={getStatusVariant()} size="sm" dot>
-              {connection.isActive === false ? "disabled" : (effectiveStatus || "Unknown")}
+              {status.label}
             </Badge>
             <Badge variant="default" size="sm">
               {authLabel}
@@ -299,9 +298,19 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
               </Badge>
             )}
             {isCooldown && connection.isActive !== false && <CooldownTimer until={modelLockUntil} />}
-            {connection.lastError && connection.isActive !== false && (
+            {status.errorIsCurrent && connection.lastError && connection.isActive !== false && (
               <span className="max-w-full truncate text-xs text-red-500 sm:max-w-[300px]" title={connection.lastError}>
-                {connection.lastError}
+                {connection.lastError}{connection.lastErrorAt ? ` · ${formatStatusTime(connection.lastErrorAt)}` : ""}
+              </span>
+            )}
+            {!status.errorIsCurrent && connection.lastError && connection.isActive !== false && (
+              <span className="max-w-full truncate text-xs text-text-muted sm:max-w-[300px]" title={`Last error: ${connection.lastError}`}>
+                last error: {connection.lastError}{connection.lastErrorAt ? ` · ${formatStatusTime(connection.lastErrorAt)}` : ""}
+              </span>
+            )}
+            {connection.lastValidatedAt && connection.isActive !== false && (
+              <span className="text-xs text-text-muted" title={`Validated at ${connection.lastValidatedAt}`}>
+                validated: {formatStatusTime(connection.lastValidatedAt)}
               </span>
             )}
             <span className="text-xs text-text-muted">#{connection.priority}</span>
@@ -457,8 +466,12 @@ ConnectionRow.propTypes = {
     displayName: PropTypes.string,
     modelLockUntil: PropTypes.string,
     testStatus: PropTypes.string,
+    authRequired: PropTypes.bool,
+    errorCode: PropTypes.oneOfType([PropTypes.string, PropTypes.number]),
     isActive: PropTypes.bool,
     lastError: PropTypes.string,
+    lastErrorAt: PropTypes.string,
+    lastValidatedAt: PropTypes.string,
     priority: PropTypes.number,
     globalPriority: PropTypes.number,
   }).isRequired,

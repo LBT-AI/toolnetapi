@@ -6,6 +6,7 @@ import { getSettings } from "@/lib/localDb";
 import { getModelInfo } from "../services/model.js";
 import { handleSttCore } from "open-sse/handlers/sttCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { resolveTestConnection } from "@/lib/auth/testConnection.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import * as log from "../utils/logger.js";
@@ -56,9 +57,14 @@ export async function handleStt(request) {
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
+  const testPin = await resolveTestConnection(request, provider);
+  if (testPin.error) return errorResponse(testPin.error.status, testPin.error.message);
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, testPin.credentialsOptions);
+    if (credentials?.connectionUnavailable) {
+      return errorResponse(credentials.status || HTTP_STATUS.SERVICE_UNAVAILABLE, credentials.reason || "Pinned connection unavailable");
+    }
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
@@ -75,6 +81,8 @@ export async function handleStt(request) {
     const result = await handleSttCore({ provider, model, formData, credentials, sttConfig: AI_PROVIDERS[provider]?.sttConfig });
 
     if (result.success) return result.response;
+
+    if (testPin.active) return result.response || errorResponse(result.status, result.error);
 
     const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
     if (shouldFallback) {

@@ -9,6 +9,7 @@ import { getSettings } from "@/lib/localDb";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleVideoProxyCore, handleDashScopeVideoCore, handleDashScopeVideoPoll, handleGensparkVideoCore, handleGensparkVideoPoll, getVideoConfig, sanitizeSecrets } from "open-sse/handlers/videoCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { resolveTestConnection } from "@/lib/auth/testConnection.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { handleComboChat } from "open-sse/services/combo.js";
@@ -164,9 +165,17 @@ export async function handleVideoCreate(request, action) {
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
+  const testPin = await resolveTestConnection(request, provider);
+  if (testPin.error) return errorResponse(testPin.error.status, testPin.error.message);
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      preferredConnectionId,
+      ...testPin.credentialsOptions,
+    });
+    if (credentials?.connectionUnavailable) {
+      return errorResponse(credentials.status || HTTP_STATUS.SERVICE_UNAVAILABLE, credentials.reason || "Pinned connection unavailable");
+    }
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
@@ -202,10 +211,13 @@ export async function handleVideoCreate(request, action) {
     });
 
     if (result.success) {
+      if (testPin.active) return withConnectionHeader(result.response, credentials.connectionId);
       await clearAccountError(credentials.connectionId, credentials, model);
       log.info("VIDEO", `${provider.toUpperCase()} | ${action} accepted (connection ${credentials.connectionId})`);
       return withConnectionHeader(result.response, credentials.connectionId);
     }
+
+    if (testPin.active) return withConnectionHeader(result.response, credentials.connectionId);
 
     // Record the failure (dashboard shows lastError/errorCode → user sees re-auth is needed)
     const { shouldFallback } = await markAccountUnavailable(
@@ -322,9 +334,14 @@ async function handleDashScopeVideoCreate(request, parsedBody, provider, model) 
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
+  const testPin = await resolveTestConnection(request, provider);
+  if (testPin.error) return errorResponse(testPin.error.status, testPin.error.message);
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, testPin.credentialsOptions);
+    if (credentials?.connectionUnavailable) {
+      return errorResponse(credentials.status || HTTP_STATUS.SERVICE_UNAVAILABLE, credentials.reason || "Pinned connection unavailable");
+    }
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
@@ -345,10 +362,13 @@ async function handleDashScopeVideoCreate(request, parsedBody, provider, model) 
     });
 
     if (result.success) {
+      if (testPin.active) return withConnectionHeader(result.response, credentials.connectionId);
       await clearAccountError(credentials.connectionId, credentials, model);
       log.info("VIDEO", `alims-intl | ${model} | SUCCEEDED (conn ${credentials.connectionId})`);
       return withConnectionHeader(result.response, credentials.connectionId);
     }
+
+    if (testPin.active) return withConnectionHeader(result.response, credentials.connectionId);
 
     const { shouldFallback } = await markAccountUnavailable(
       credentials.connectionId, result.status, result.error, provider, model
@@ -380,9 +400,14 @@ async function handleGensparkVideoCreate(request, parsedBody, provider, model) {
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
+  const testPin = await resolveTestConnection(request, provider);
+  if (testPin.error) return errorResponse(testPin.error.status, testPin.error.message);
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, testPin.credentialsOptions);
+    if (credentials?.connectionUnavailable) {
+      return errorResponse(credentials.status || HTTP_STATUS.SERVICE_UNAVAILABLE, credentials.reason || "Pinned connection unavailable");
+    }
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {
@@ -404,10 +429,13 @@ async function handleGensparkVideoCreate(request, parsedBody, provider, model) {
     });
 
     if (result.success) {
+      if (testPin.active) return withConnectionHeader(result.response, credentials.connectionId);
       await clearAccountError(credentials.connectionId, credentials, model);
       log.info("VIDEO", `genspark | ${model} | SUCCEEDED (conn ${credentials.connectionId})`);
       return withConnectionHeader(result.response, credentials.connectionId);
     }
+
+    if (testPin.active) return withConnectionHeader(result.response, credentials.connectionId);
 
     if (result.status !== HTTP_STATUS.REQUEST_TIMEOUT) {
       const { shouldFallback } = await markAccountUnavailable(

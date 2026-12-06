@@ -4,6 +4,7 @@ import { getProviderModels, PROVIDER_ID_TO_ALIAS } from "open-sse/config/provide
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { UPDATER_CONFIG } from "@/shared/constants/config";
 import { pingModelByKind } from "@/app/api/models/test/ping";
+import { issueTestConnectionToken } from "@/lib/auth/testConnectionToken.js";
 
 /**
  * POST /api/providers/[id]/test-models
@@ -17,8 +18,15 @@ export async function POST(request, { params }) {
     if (!connection) {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });
     }
+    if (connection.isActive === false) {
+      return NextResponse.json({ error: "Connection is disabled" }, { status: 403 });
+    }
 
     const providerId = connection.provider;
+    // Pin every probe to this exact connection. The token is signed server-side
+    // and bound to provider + expiry, so a public caller cannot select an
+    // arbitrary internal connection by supplying a header itself.
+    const testToken = issueTestConnectionToken(id, providerId);
     const isCompatible = isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId);
     const alias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
 
@@ -45,13 +53,13 @@ export async function POST(request, { params }) {
     // This prevents race condition where multiple requests concurrently refresh the same token.
     const [first, ...rest] = models;
     const firstKind = first.kind || first.type || "llm";
-    const firstResult = await pingModelByKind(`${alias}/${first.id}`, firstKind, baseUrl);
+    const firstResult = await pingModelByKind(`${alias}/${first.id}`, firstKind, baseUrl, testToken);
     const results = [{ modelId: first.id, name: first.name || first.id, ...firstResult }];
 
     if (rest.length > 0) {
       const restResults = await Promise.all(
         rest.map(async (model) => {
-          const result = await pingModelByKind(`${alias}/${model.id}`, model.kind || model.type || "llm", baseUrl);
+          const result = await pingModelByKind(`${alias}/${model.id}`, model.kind || model.type || "llm", baseUrl, testToken);
           return { modelId: model.id, name: model.name || model.id, ...result };
         })
       );
@@ -61,6 +69,6 @@ export async function POST(request, { params }) {
     return NextResponse.json({ provider: providerId, connectionId: id, results });
   } catch (error) {
     console.log("Error testing models:", error);
-    return NextResponse.json({ error: "Test failed" }, { status: 500 });
+    return NextResponse.json({ error: `Test failed: ${error?.message || String(error)}` }, { status: 500 });
   }
 }

@@ -51,6 +51,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     ? excludeConnectionIds
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
+  const strictConnectionId = options?.strictConnectionId === true && !!preferredConnectionId;
   // Acquire mutex to prevent race conditions
   const currentMutex = selectionMutex;
   let resolveMutex;
@@ -65,6 +66,21 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth || !!CLI_FREE_PROVIDERS[providerId]?.noAuth;
     const connections = await getProviderConnections({ provider: providerId, isActive: true });
     log.debug("AUTH", `${provider} | total connections: ${connections.length}, excludeIds: ${excludeSet.size > 0 ? [...excludeSet].join(",") : "none"}, model: ${model || "any"}`);
+
+    // Guard: an isolated test is pinned to ONE connection. Never fabricate a
+    // "public" credential or silently select a different account for it.
+    if (strictConnectionId) {
+      const pinned = connections.find(c => c.id === preferredConnectionId);
+      if (!pinned) {
+        return { connectionUnavailable: true, status: 404, reason: "Pinned connection not found or inactive" };
+      }
+      if (pinned.authRequired) {
+        return { connectionUnavailable: true, status: 401, authRequired: true, reason: "Pinned connection requires re-authentication" };
+      }
+      if (isModelLockActive(pinned, model)) {
+        return { connectionUnavailable: true, status: 429, reason: "Model is currently unavailable on the pinned connection" };
+      }
+    }
 
     if (connections.length === 0) {
       if (isFreeNoAuth) {
@@ -106,6 +122,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     // persistent: a cooldown expiring is NOT evidence the credentials are valid.
     const availableConnections = connections.filter(c => {
       if (excludeSet.has(c.id)) return false;
+      if (strictConnectionId && c.id !== preferredConnectionId) return false;
       if (c.authRequired) return false;
       if (isModelLockActive(c, model)) return false;
       // Antigravity: skip if live quota exhausted for this model
@@ -131,6 +148,9 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     });
 
     if (availableConnections.length === 0) {
+      if (strictConnectionId) {
+        return { connectionUnavailable: true, status: 429, reason: "Pinned connection is unavailable for this model" };
+      }
       // Re-auth is a terminal state for selection: never silently reuse a
       // rejected token and never report it as a cooldown/model-not-found.
       if (connections.length > 0 && connections.every(c => c.authRequired)) {
@@ -461,19 +481,24 @@ export async function clearAccountError(connectionId, currentConnection, model =
       return;
     }
 
-    if (remainingActiveLocks.length === 0) {
+    if (verified) {
+      const validatedAt = new Date().toISOString();
+      if (remainingActiveLocks.length === 0) {
+        Object.assign(clearObj, { testStatus: "active", lastError: null, lastErrorAt: null, errorCode: null, backoffLevel: 0, lastValidatedAt: validatedAt });
+      } else {
+        // Validation is authoritative for the connection even while unrelated
+        // models remain locked; it never clears modelLock_* keys.
+        Object.assign(clearObj, {
+          testStatus: "active",
+          lastError: null,
+          lastErrorAt: null,
+          errorCode: null,
+          lastValidatedAt: validatedAt,
+        });
+      }
+      clearObj.authRequired = null;
+    } else if (remainingActiveLocks.length === 0) {
       Object.assign(clearObj, { testStatus: "active", lastError: null, lastErrorAt: null, errorCode: null, backoffLevel: 0 });
-      if (verified) clearObj.authRequired = null;
-    } else if (verified) {
-      // Validation is authoritative for the connection even while unrelated
-      // models remain locked; it never clears modelLock_* keys.
-      Object.assign(clearObj, {
-        testStatus: "active",
-        lastError: null,
-        lastErrorAt: null,
-        errorCode: null,
-        authRequired: null,
-      });
     }
 
     await updateProviderConnection(connectionId, clearObj);

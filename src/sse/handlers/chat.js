@@ -32,6 +32,7 @@ import {
   getConnectionModelPools,
 } from "@/lib/alibaba/modelPool.js";
 import { resolveProviderId, FREE_PROVIDERS, CLI_FREE_PROVIDERS } from "@/shared/constants/providers.js";
+import { resolveTestConnection } from "@/lib/auth/testConnection.js";
 
 // noAuth providers (e.g. opencode) use proxies, not separate accounts.
 // Each proxy is a separate daily quota bucket (1 IP = 1 "account").
@@ -279,6 +280,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   const resolvedProviderId = resolveProviderId(provider);
   const isFreeNoAuth = !!FREE_PROVIDERS[resolvedProviderId]?.noAuth || !!CLI_FREE_PROVIDERS[resolvedProviderId]?.noAuth;
 
+  // Isolated model tests carry a server-issued pin. No fallback, no cross-account
+  // selection and no error-state mutation for the duration of this request.
+  const testPin = await resolveTestConnection(request, provider);
+  if (testPin.error) return errorResponse(testPin.error.status, testPin.error.message);
+
   while (true) {
     // noAuth providers: stop cascading after N attempts — connections are proxies,
     // not separate quota-bearing accounts. If upstream returns 429 for all of them,
@@ -288,7 +294,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return unavailableResponse(HTTP_STATUS.TOO_MANY_REQUESTS || 429, lastError || `[${provider}/${model}] Rate limited`, null, `retry after a few seconds`);
     }
 
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { returnAuthRequiredMarker: true });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      returnAuthRequiredMarker: true,
+      ...testPin.credentialsOptions,
+    });
+
+    if (credentials?.connectionUnavailable) {
+      return errorResponse(credentials.status || HTTP_STATUS.SERVICE_UNAVAILABLE, credentials.reason || "Pinned connection unavailable");
+    }
 
     // Re-auth required: never reuse a rejected token, never report it as a
     // model/cooldown problem, and never rotate the pool to work around it.
@@ -313,10 +326,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     }
 
     // Account selection shown in the unified "▶" line (acc:...)
-    const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
+    const refreshedCredentials = testPin.active ? credentials : await checkAndRefreshToken(provider, credentials);
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
-    if ((provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
+    if (!testPin.active && (provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
       const pid = await getProjectIdForConnection(credentials.connectionId, refreshedCredentials.accessToken, provider);
       if (pid) {
         refreshedCredentials.projectId = pid;
@@ -359,6 +372,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // Detect source format by endpoint + body
       sourceFormatOverride: request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null,
       onCredentialsRefreshed: async (newCreds) => {
+        if (testPin.active) return;
         await updateProviderCredentials(credentials.connectionId, {
           ...newCreds,
           existingProviderSpecificData: credentials.providerSpecificData,
@@ -367,6 +381,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         });
       },
       onRequestSuccess: async () => {
+        if (testPin.active) return;
         await clearAccountError(credentials.connectionId, credentials, model);
         // "Consecutive" strikes: a success clears the breaker for this pair.
         clearAntigravityStrikes(credentials.connectionId, model);
@@ -374,6 +389,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     });
 
     if (result.success) return result.response;
+
+    // Isolated test: report the result verbatim, never touch connection state
+    // and never try another account/proxy.
+    if (testPin.active) return result.response;
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;

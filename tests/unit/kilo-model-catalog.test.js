@@ -73,15 +73,16 @@ describe("Kilo Model Catalog & Integration Audit", () => {
     const EXPECTED_FREE_MODEL_IDS = [
       "kilo-auto/free",
       "openrouter/free",
-      "reflection/beam-free",
+      "reflection/beam-contributor",
+      "recursive/flint-v1.1:free",
+      "stealth/tinsel-alpha",
+      "scaledown/toolcall:free",
+      "stealth/glyph-cluster",
       "liquid/lfm-3-1.7b:free",
-      "cohere/north-mini-code:free",
       "particle-ai/particle-1:free",
-      "inclusionai/ling-3.2-flash:free",
       "nvidia/nemotron-3-ultra-550b-a55b:free",
       "nvidia/nemotron-3.5-lightning:free",
       "baidu/ernie-5.5-flash-preview:free",
-      "dots-studio/dots-3-note-preview:free",
       "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
       "nvidia/nemotron-3.5-super-vl:free",
     ];
@@ -103,7 +104,7 @@ describe("Kilo Model Catalog & Integration Audit", () => {
       }
     });
 
-    it("includes all 13 verified active free models in kilocode and kilo-gateway", () => {
+    it("includes all 14 verified active free models in kilocode and kilo-gateway", () => {
       const kcIds = new Set(kilocodeRegistry.models.map((m) => m.id));
       const kgwIds = new Set(kiloGatewayRegistry.models.map((m) => m.id));
 
@@ -140,8 +141,95 @@ describe("Kilo Model Catalog & Integration Audit", () => {
 
       const kcModels = getProviderModels("kc");
       const kgwModels = getProviderModels("kgw");
-      expect(kcModels.length).toBe(13);
-      expect(kgwModels.length).toBeGreaterThanOrEqual(15);
+      expect(kcModels.length).toBe(14);
+      expect(kgwModels.length).toBeGreaterThanOrEqual(16);
+    });
+  });
+
+  describe("Live Catalog Sync -- New Models & Metadata", () => {
+    it("adds reflection/beam-contributor with contributor tier and reasoning capabilities", () => {
+      const model = kilocodeRegistry.models.find((m) => m.id === "reflection/beam-contributor");
+      expect(model).toBeDefined();
+      expect(model.serviceTier).toBe("free-contributor");
+      expect(model.maxOutputTokens).toBe(131072);
+      expect(model.mayTrainOnYourPrompts).toBe(true);
+      expect(model.supportsReasoning).toBe(true);
+      expect(model.supportsTools).toBe(true);
+      expect(model.supportsVision).toBe(false);
+    });
+
+    it("adds recursive/flint-v1.1:free with correct metadata", () => {
+      const model = kilocodeRegistry.models.find((m) => m.id === "recursive/flint-v1.1:free");
+      expect(model).toBeDefined();
+      expect(model.serviceTier).toBe("free");
+      expect(model.maxOutputTokens).toBe(235929);
+      expect(model.supportsReasoning).toBe(true);
+      expect(model.supportsTools).toBe(true);
+    });
+
+    it("adds stealth/tinsel-alpha with vision, audio, and large output", () => {
+      const model = kilocodeRegistry.models.find((m) => m.id === "stealth/tinsel-alpha");
+      expect(model).toBeDefined();
+      expect(model.maxOutputTokens).toBe(943718);
+      expect(model.supportsVision).toBe(true);
+      expect(model.supportsAudio).toBe(true);
+      expect(model.supportsReasoning).toBe(true);
+      expect(model.supportsTools).toBe(true);
+    });
+
+    it("adds scaledown/toolcall:free as tool-only model without reasoning", () => {
+      const model = kilocodeRegistry.models.find((m) => m.id === "scaledown/toolcall:free");
+      expect(model).toBeDefined();
+      expect(model.maxOutputTokens).toBe(900000);
+      expect(model.supportsTools).toBe(true);
+      expect(model.supportsVision).toBe(false);
+    });
+
+    it("adds stealth/glyph-cluster with correct limits", () => {
+      const model = kilocodeRegistry.models.find((m) => m.id === "stealth/glyph-cluster");
+      expect(model).toBeDefined();
+      expect(model.maxOutputTokens).toBe(256000);
+      expect(model.contextLength).toBe(256000);
+      expect(model.supportsReasoning).toBe(true);
+    });
+
+    it("retains particle-ai/particle-1:free with vision and reasoning", () => {
+      const model = kilocodeRegistry.models.find((m) => m.id === "particle-ai/particle-1:free");
+      expect(model).toBeDefined();
+      expect(model.supportsVision).toBe(true);
+      expect(model.supportsReasoning).toBe(true);
+      expect(model.maxOutputTokens).toBe(943718);
+    });
+
+    it("removes deprecated free models (beam-free, cohere, ling, dots)", () => {
+      const dead = ["reflection/beam-free", "cohere/north-mini-code:free", "inclusionai/ling-3.2-flash:free", "dots-studio/dots-3-note-preview:free"];
+      for (const id of dead) {
+        expect(kilocodeRegistry.models.some((m) => m.id === id)).toBe(false);
+        expect(kiloGatewayRegistry.models.some((m) => m.id === id)).toBe(false);
+        expect(VERIFIED_KILO_STATIC_FREE_MODELS.some((m) => m.id === id)).toBe(false);
+      }
+    });
+
+    it("includes metadata on all free models (serviceTier, maxOutputTokens, mayTrainOnYourPrompts, pricing)", () => {
+      for (const m of kilocodeRegistry.models) {
+        if (m.isFree) {
+          expect(m.serviceTier).toBeTruthy();
+          expect(typeof m.maxOutputTokens).toBe("number");
+          expect(m.mayTrainOnYourPrompts).toBe(true);
+          expect(m.pricing).toEqual({ prompt: "0", completion: "0" });
+        }
+      }
+    });
+
+    it("parser excludes paid models with zero price but isFree=false", async () => {
+      const raw = [
+        { id: "paid/zero-price", name: "Paid", isFree: false, context_length: 1000, pricing: { prompt: "0", completion: "0" }, architecture: { input_modalities: ["text"] } },
+        { id: "free/one", name: "Free", isFree: true, context_length: 1000, pricing: { prompt: "0", completion: "0" }, architecture: { input_modalities: ["text"] } },
+      ];
+      const { parseKiloFreeModels } = await import("../../src/app/api/providers/kilo/free-models/route.js");
+      const parsed = parseKiloFreeModels(raw);
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0].id).toBe("free/one");
     });
   });
 
@@ -156,12 +244,12 @@ describe("Kilo Model Catalog & Integration Audit", () => {
         architecture: { input_modalities: ["text"] },
       },
       {
-        id: "reflection/beam-free",
-        name: "Reflection: Beam 1.0 (free)",
+        id: "reflection/beam-contributor",
+        name: "Reflection: Beam 1.0 Contributor",
         isFree: true,
-        pricing: { prompt: "0.000000000000", completion: "0.000000000000" },
+        pricing: { prompt: "0", completion: "0" },
         context_length: 1048576,
-        supported_parameters: ["tools"],
+        supported_parameters: ["tools", "reasoning", "include_reasoning"],
         architecture: { input_modalities: ["text"] },
       },
       {
@@ -187,7 +275,7 @@ describe("Kilo Model Catalog & Integration Audit", () => {
       expect(filtered).toHaveLength(3);
       const ids = filtered.map((m) => m.id);
       expect(ids).toContain("kilo-auto/free");
-      expect(ids).toContain("reflection/beam-free");
+      expect(ids).toContain("reflection/beam-contributor");
       expect(ids).toContain("liquid/lfm-2.5-2.6b:free");
       expect(ids).not.toContain("anthropic/claude-sonnet-4.5");
     });
@@ -216,14 +304,14 @@ describe("Kilo Model Catalog & Integration Audit", () => {
           isFree: true,
           context_length: 256000,
         },
-        {
-          id: "dots-studio/dots-3-note-preview:free",
-          name: "Dots Note Preview",
-          isFree: true,
-          context_length: 512000,
-          supported_parameters: ["tools"],
-          architecture: { input_modalities: ["text", "image"] },
-        },
+      {
+        id: "stealth/glyph-cluster",
+        name: "Glyph Cluster",
+        isFree: true,
+        context_length: 256000,
+        supported_parameters: ["tools", "reasoning", "include_reasoning"],
+        architecture: { input_modalities: ["text"] },
+      },
       ];
 
       const parsed = parseKiloFreeModels(raw);
@@ -233,8 +321,9 @@ describe("Kilo Model Catalog & Integration Audit", () => {
       expect(parsed[0].supportsReasoning).toBe(true);
       expect(parsed[0].supportsVision).toBe(false);
 
-      expect(parsed[1].id).toBe("dots-studio/dots-3-note-preview:free");
-      expect(parsed[1].supportsVision).toBe(true);
+      expect(parsed[1].id).toBe("stealth/glyph-cluster");
+      expect(parsed[1].supportsVision).toBe(false);
+      expect(parsed[1].supportsReasoning).toBe(true);
     });
 
     it("returns static fallback list when upstream fetch fails and no cache exists", async () => {

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-ARG NODE_IMAGE=node:22.23.4-alpine
+ARG NODE_IMAGE=node:22.24.0-alpine
 FROM ${NODE_IMAGE} AS base
 WORKDIR /app
 
